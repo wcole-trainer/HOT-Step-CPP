@@ -329,8 +329,12 @@ static size_t bytes_of_cond_enc(const CondGGML * m) {
     return m && m->wctx.buffer ? ggml_backend_buffer_get_size(m->wctx.buffer) : 0;
 }
 
+// Includes the runtime adapter delta buffer, which del_dit frees with the DiT.
 static size_t bytes_of_dit(const DiTGGML * m) {
-    return m && m->wctx.buffer ? ggml_backend_buffer_get_size(m->wctx.buffer) : 0;
+    if (!m) return 0;
+    size_t n = m->wctx.buffer ? ggml_backend_buffer_get_size(m->wctx.buffer) : 0;
+    if (m->lora.buffer) n += ggml_backend_buffer_get_size(m->lora.buffer);
+    return n;
 }
 
 static size_t bytes_of_vae_enc(const VAEEncoder * m) {
@@ -407,38 +411,66 @@ CondGGML * store_require_cond_enc(ModelStore * s, const ModelKey & k) {
 }
 
 DiTGGML * store_require_dit(ModelStore * s, const ModelKey & k) {
-    std::lock_guard<std::mutex> lock(s->mtx);
+    std::unique_lock<std::mutex> lock(s->mtx);
     if (auto * hit = cache_hit<DiTGGML>(s, k)) {
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
         evict_all_except(s, k);
     } else {
-        // EVICT_NEVER: still evict stale DiTs with the same base model but
-        // different adapter params (path, scale, group_scales). Without this,
-        // each adapter switch accumulates a full DiT copy (~3-4 GB) that is
-        // never freed, eventually pushing into shared memory or OOM.
-        // We already know the exact key is not cached (cache_hit returned null),
-        // so any DiT with the same base path must have different adapter fields.
-        for (auto it = s->gpu.begin(); it != s->gpu.end(); ) {
-            if (it->first.kind == MODEL_DIT && it->first.path == k.path) {
-                GpuEntry & e = it->second;
-                if (e.refcount > 0) {
-                    fprintf(stderr, "[Store] WARNING: stale DiT still in use (refcount=%d), "
-                                    "cannot evict for adapter swap\n", e.refcount);
+        // EVICT_NEVER: the exact key is not cached, so evict every idle DiT,
+        // whatever its base checkpoint or adapter. Two DiT stacks (plus any
+        // runtime adapter deltas, which del_dit frees with the DiT) do not
+        // fit next to each other on a typical GPU, and the old one would
+        // otherwise stay resident forever and make this load fail with OOM.
+        // A DiT that is still in use is never evicted: wait for its release
+        // (lock dropped while sleeping), then give up cleanly on timeout
+        // instead of attempting an allocation that will OOM.
+        const int wait_ms_max = 120000;
+        const int poll_ms     = 250;
+        int       waited_ms   = 0;
+        for (;;) {
+            if (auto * hit = cache_hit<DiTGGML>(s, k)) {
+                return hit;  // another thread loaded it while we waited
+            }
+            int busy = 0;
+            for (auto it = s->gpu.begin(); it != s->gpu.end(); ) {
+                if (it->first.kind != MODEL_DIT) {
                     ++it;
                     continue;
                 }
-                fprintf(stderr, "[Store] Adapter swap: evicting DiT (adapter=%s → %s, %.1f MB)\n",
+                GpuEntry & e = it->second;
+                if (e.refcount > 0) {
+                    busy++;
+                    ++it;
+                    continue;
+                }
+                fprintf(stderr, "[Store] Evict idle DiT %s (adapter=%s) for %s (adapter=%s), %.1f MB\n",
+                        it->first.path.c_str(),
                         it->first.adapter_path.empty() ? "(none)" : it->first.adapter_path.c_str(),
-                        k.adapter_path.empty()         ? "(none)" : k.adapter_path.c_str(),
+                        k.path.c_str(),
+                        k.adapter_path.empty() ? "(none)" : k.adapter_path.c_str(),
                         (float) e.bytes / (1024.0f * 1024.0f));
                 s->handle_to_key.erase(e.ptr);
                 e.deleter(e.ptr);
                 it = s->gpu.erase(it);
-            } else {
-                ++it;
             }
+            if (busy == 0) {
+                break;
+            }
+            if (waited_ms >= wait_ms_max) {
+                fprintf(stderr, "[Store] ERROR: %d DiT(s) still in use after %d s, not loading %s "
+                                "(would not fit next to them)\n", busy, waited_ms / 1000, k.path.c_str());
+                return nullptr;
+            }
+            if (waited_ms == 0) {
+                fprintf(stderr, "[Store] %d DiT(s) in use, waiting up to %d s for release before loading %s\n",
+                        busy, wait_ms_max / 1000, k.path.c_str());
+            }
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+            waited_ms += poll_ms;
+            lock.lock();
         }
     }
     Timer        t;
@@ -450,10 +482,8 @@ DiTGGML * store_require_dit(ModelStore * s, const ModelKey & k) {
         fprintf(stderr, "[Store] DiT load failed, retrying in 500ms (possible CUDA context issue)...\n");
         delete m;
         {
-            // Temporarily unlock to allow other threads to proceed during sleep.
-            // Note: lock_guard does not support unlock, so we use a scoped sleep
-            // while still holding the lock. This is acceptable since the store
-            // mutex is process-wide and the 500ms delay only matters here.
+            // Sleep while still holding the lock. This is acceptable since the
+            // store mutex is process-wide and the 500ms delay only matters here.
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
         m = new DiTGGML();
